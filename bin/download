@@ -23,7 +23,11 @@ tag_url="https://github.com/${PK_GH_REPO}/releases/tag/v${VERSION}"
 fetch() {
   # Release assets are public, so an absent token is not an error; pk_fetch
   # just falls back to anonymous access, which still works but is rate limited.
-  pk_fetch "$1" "$2"
+  #
+  # $1 asset name, $2 destination path. The version is the one being installed.
+  # The download has two paths: the direct URL, and the REST API when the
+  # direct path is refused by the server. See pk_fetch_release_asset.
+  pk_fetch_release_asset "$VERSION" "$1" "$2"
 }
 
 # The manifest is fetched FIRST because it is both the digest authority and the
@@ -32,7 +36,7 @@ fetch() {
 # also why the artifact URL is never reconstructed from the version: see
 # pk_distribution_zip for why deriving it cannot work for a release candidate.
 echo "Downloading ${sums_url}"
-if ! fetch "$sums_url" "${download_dir}/${sums_name}"; then
+if ! fetch "$sums_name" "${download_dir}/${sums_name}"; then
   pk_explain_fetch_failure "$sums_name" "$VERSION"
   echo "This release is unusable without its digest manifest. Fail-closed abort." >&2
   echo "  ${tag_url}" >&2
@@ -50,7 +54,7 @@ fi
 zip_url="$(pk_release_url "$VERSION" "$zip_name")"
 
 echo "Downloading ${zip_url}"
-if ! fetch "$zip_url" "${download_dir}/${zip_name}"; then
+if ! fetch "$zip_name" "${download_dir}/${zip_name}"; then
   # Distinguish "no such version" from "GitHub refused us", which both used to
   # surface as the same opaque "could not download" message.
   pk_explain_fetch_failure "$zip_name" "$VERSION"

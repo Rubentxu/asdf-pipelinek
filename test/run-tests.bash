@@ -131,6 +131,19 @@ path="\${url%%\?*}"
 name="\$(basename "\$path")"
 [ -z "\$name" ] && name=releases
 
+# A download path the SERVER refuses: the stub answers with the status the
+# test names and serves NO body, so the plugin sees the refusal and not a
+# truncated file. This is the shape of the measured 2026-11-08 outage, where
+# github.com answered 504 for every release asset while the API answered.
+case "\$url" in
+  */releases/download/*)
+    if [ -n "\${STUB_DOWNLOAD_STATUS:-}" ]; then
+      emit_status "\$STUB_DOWNLOAD_STATUS"
+      exit 22
+    fi
+    ;;
+esac
+
 for base in "\${STUB_FIXTURES:-}" "\$FIXTURES"; do
   [ -z "\$base" ] && continue
   [ -d "\$base" ] || continue
@@ -425,6 +438,62 @@ fi
 
 # Restore the fixture the remaining sections rely on.
 printf '%s  pipelinek-0.43.0.zip\n' "$real_digest" > "${SUMS}/SHA256SUMS"
+
+########################################################################
+section "the download has two paths"
+
+# MEASURED on 2026-11-08: github.com answered HTTP 504 for EVERY release
+# asset of this project AND of an unrelated one, for twenty minutes, while
+# api.github.com answered normally and served the very same asset by its id.
+# A user in that window was told the release was unusable, and it was not.
+#
+# So the direct path is tried first and the REST API is the second road to the
+# same bytes. The digest is verified after the download either way, so the
+# second road cannot change WHICH bytes are accepted.
+
+API_DIR="${WORK}/api"
+mkdir -p "$API_DIR"
+# The single release the API answers for a tag lookup.
+cat > "${API_DIR}/v0.43.0" <<'JSON'
+{
+  "tag_name": "v0.43.0",
+  "name": "PipelineK v0.43.0",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/Rubentxu/pipeline-kotlin/releases/assets/4242",
+      "id": 4242,
+      "name": "SHA256SUMS"
+    },
+    {
+      "url": "https://api.github.com/repos/Rubentxu/pipeline-kotlin/releases/assets/4343",
+      "id": 4343,
+      "name": "pipelinek-0.43.0.zip"
+    }
+  ]
+}
+JSON
+# The bytes the API serves, addressed by the asset id.
+printf '%s  pipelinek-0.43.0.zip\n' "$real_digest" > "${API_DIR}/4242"
+cp "${DL}/pipelinek-0.43.0.zip" "${API_DIR}/4343"
+
+DL_504="${WORK}/dl504"
+mkdir -p "$DL_504"
+out_504="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$API_DIR" STUB_DOWNLOAD_STATUS=504 \
+  ASDF_INSTALL_TYPE=version ASDF_INSTALL_VERSION=0.43.0 \
+  ASDF_DOWNLOAD_PATH="$DL_504" "${REPO_ROOT}/bin/download" 2>&1)"
+assert_status "a download path the server refuses does not stop the install" "0" "$?"
+assert_contains "and the bytes it served are still verified" "SHA-256 verified" "$out_504"
+
+# When NEITHER path serves the bytes, the install fails closed. The second
+# road is a fallback, never a way to accept something unverified.
+DL_504_ALSO="${WORK}/dl504also"
+mkdir -p "$DL_504_ALSO"
+out_504_also="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="${WORK}/empty" \
+  STUB_DOWNLOAD_STATUS=504 ASDF_INSTALL_TYPE=version ASDF_INSTALL_VERSION=0.43.0 \
+  ASDF_DOWNLOAD_PATH="$DL_504_ALSO" "${REPO_ROOT}/bin/download" 2>&1)"
+assert_status "a download refused on both paths fails closed" "1" "$?"
+assert_contains "and says the release is unusable" \
+  "unusable without its digest manifest" "$out_504_also"
 
 ########################################################################
 section "download distinguishes WHY a fetch failed"

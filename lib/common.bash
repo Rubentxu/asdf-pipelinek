@@ -208,6 +208,103 @@ pk_explain_fetch_failure() {
   esac
 }
 
+# THE REST API IS A SECOND PATH TO THE SAME BYTES.
+#
+# The direct download URL is served by a redirector, and that redirector is not
+# always well. MEASURED on 2026-11-08: it answered HTTP 504 for EVERY release
+# asset of this repo AND of an unrelated repository, for twenty minutes, while
+# api.github.com answered normally and served the very same asset by its id.
+# A user who tried to install a release in that window was told the release
+# was unusable, when it was not.
+#
+# So the download has TWO paths, and the second one is tried when the first
+# one is refused BY THE SERVER. The bytes are verified against the published
+# digest after the download either way, so the second path cannot change
+# WHICH bytes are accepted: it only changes which road they arrive by.
+#
+# A refusal that is about the release itself (404: no such version) or about
+# the request (403/429: the rate limit) is NOT a road being closed: those are
+# answered the same way they always were, because the API would say the same.
+pk_api_asset_url() {
+  # The URL of a release asset, addressed by its id.
+  # $1 version, $2 asset name. Prints the URL; returns 1 when it cannot be told.
+  local version="$1" asset="$2"
+  local auth=()
+  local token
+  if token="$(pk_github_token)"; then
+    auth=(-H "Authorization: token ${token}")
+  fi
+  local json
+  json="$(curl -fsSL --retry 3 "${auth[@]}" \
+    "https://api.github.com/repos/${PK_GH_REPO}/releases/tags/v${version}" 2>/dev/null)" || return 1
+  # The asset's own "url" IS the endpoint that serves its bytes, so the id
+  # does not have to be assembled here. The "name" of an asset comes AFTER its
+  # "id" in the response, so the id is remembered and printed when the name
+  # that follows it is the one asked for.
+  printf '%s' "$json" | awk -v want="$asset" '
+    match($0, /"id"[[:space:]]*:[[:space:]]*[0-9]+/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^"id"[[:space:]]*:[[:space:]]*/, "", s)
+      id = s
+    }
+    match($0, /"url"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^"url"[[:space:]]*:[[:space:]]*"/, "", s)
+      sub(/"$/, "", s)
+      # Only an ASSET has a url that names the asset endpoint; the release
+      # object has a url of its own, and that one serves no bytes.
+      if (s ~ /\/releases\/assets\//) url = s
+    }
+    match($0, /"name"[[:space:]]*:[[:space:]]*"[^"]*"/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^"name"[[:space:]]*:[[:space:]]*"/, "", s)
+      sub(/"$/, "", s)
+      if (s == want && url != "") { print url; exit }
+    }
+  '
+}
+
+# Download a release asset through the REST API.
+# $1 version, $2 asset name, $3 destination path.
+pk_fetch_asset_by_api() {
+  local version="$1" asset="$2" dest="$3"
+  local url
+  url="$(pk_api_asset_url "$version" "$asset")" || return 1
+  [ -n "$url" ] || return 1
+  local auth=()
+  local token
+  if token="$(pk_github_token)"; then
+    auth=(-H "Authorization: token ${token}")
+  fi
+  # The octet-stream accept header is what makes the endpoint serve the
+  # asset's bytes instead of its metadata.
+  curl -fsSL --retry 3 "${auth[@]}" -H "Accept: application/octet-stream" \
+    -o "$dest" "$url" 2>/dev/null
+}
+
+# Fetch a release asset: the direct URL first, the REST API when the direct
+# path is refused by the server.
+# $1 version, $2 asset name, $3 destination path.
+pk_fetch_release_asset() {
+  local version="$1" asset="$2" dest="$3"
+  local url
+  url="$(pk_release_url "$version" "$asset")"
+  if pk_fetch "$url" "$dest"; then
+    return 0
+  fi
+  local direct_status="${PK_LAST_STATUS:-000}"
+  case "$direct_status" in
+    5*|000)
+      # The road is closed, not the release: try the other one.
+      if pk_fetch_asset_by_api "$version" "$asset" "$dest"; then
+        return 0
+      fi
+      ;;
+  esac
+  PK_LAST_STATUS="$direct_status"
+  return 1
+}
+
 # Fetch a URL to stdout, authenticating when possible. $1 url.
 pk_fetch_stdout() {
   local auth=()
