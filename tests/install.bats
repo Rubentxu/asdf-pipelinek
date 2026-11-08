@@ -10,6 +10,18 @@
 bats_require_minimum_version 1.5.0
 
 setup() {
+    # The download resolves its token from $HOME -- the gh configuration lives
+    # there -- and this suite replaces $HOME with an empty directory to keep
+    # itself hermetic. The token is taken BEFORE the replacement and carried in
+    # the environment, so the download can still reach the API that serves the
+    # assets when the direct path is refused by the server.
+    if [ -z "${GITHUB_TOKEN:-}" ] && [ -z "${GITHUB_API_TOKEN:-}" ]; then
+        # shellcheck source=../lib/common.bash
+        source "${BATS_TEST_DIRNAME}/../lib/common.bash"
+        GITHUB_TOKEN="$(pk_github_token 2>/dev/null || true)"
+        export GITHUB_TOKEN
+    fi
+
     export HOME="${BATS_TEST_TMPDIR}/home"
     mkdir -p "$HOME"
     export ASDF_DOWNLOAD_PATH="${BATS_TEST_TMPDIR}/downloads"
