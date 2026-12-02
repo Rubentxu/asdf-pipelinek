@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# asdf-pipelinek bin/exec-env: tripwire for corrupt installs.
+#
+# asdf answers "already installed" without revalidating the directory, so an
+# install labelled 0.103.0 that holds 0.102.0's jars keeps serving the old
+# version silently forever. This callback runs on every shim invocation, so
+# the check must be by file name only: no JVM, no network, no reordering of
+# the command the user actually asked for.
+#
+# It is a warning, never a block: asdf EVALUATES this callback's stdout as
+# shell code, so stdout stays empty, the diagnostic goes to stderr, and the
+# exit status is always 0.
+set -uo pipefail
+
+install_dir="${ASDF_INSTALL_PATH:-}"
+[ -n "$install_dir" ] || exit 0
+[ -z "${PIPELINEK_SKIP_INSTALL_CHECK:-}" ] || exit 0
+
+dir="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "${dir}/lib/common.bash"
+
+rc=0
+reason="$(pk_install_health "$install_dir")" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  version="${install_dir##*/}"
+  {
+    printf 'pipelinek (asdf): install %s is corrupt: %s\n' "$version" "$reason"
+    printf 'pipelinek (asdf): repair with:  asdf uninstall pipelinek %s && asdf install pipelinek %s\n' \
+      "$version" "$version"
+    printf 'pipelinek (asdf): or check every install:  bash %s/bin/verify-install --fix\n' "$dir"
+    printf 'pipelinek (asdf): to silence this warning:  export PIPELINEK_SKIP_INSTALL_CHECK=1\n'
+  } >&2
+fi
+exit 0

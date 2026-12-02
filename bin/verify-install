@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# asdf-pipelinek bin/verify-install: doctor for installed pipelinek versions.
+#
+# asdf never revalidates an install it already has, which is how a directory
+# labelled with one version can end up holding another version's bytes. This
+# script finds those installs and can remove them, so the next 'asdf install'
+# rebuilds them from a verified download.
+#
+#   bin/verify-install [--fix] [--deep] [version ...]
+#
+#   (no versions)  every version under $ASDF_DATA_DIR/installs/pipelinek
+#   --fix          remove installs PROVEN corrupt. A verification that could
+#                  not run (network, missing release) is never evidence, so an
+#                  UNVERIFIED install is never deleted.
+#   --deep         re-download the release archive, verify its published
+#                  SHA-256, and compare every installed bin/ and lib/ file
+#                  against it. Needs the network.
+#
+# Exit status: 0 when no install was found corrupt (including UNVERIFIED),
+# 1 when at least one was, 2 on a usage error.
+set -uo pipefail
+
+dir="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "${dir}/lib/common.bash"
+
+usage() {
+  printf 'usage: bin/verify-install [--fix] [--deep] [version ...]\n'
+  printf '  --fix   remove installs proven corrupt\n'
+  printf '  --deep  re-download the release archive and compare file digests\n'
+}
+
+fix=0
+deep=0
+versions=()
+for arg in "$@"; do
+  case "$arg" in
+    --fix) fix=1 ;;
+    --deep) deep=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) printf 'unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
+    *) versions+=("$arg") ;;
+  esac
+done
+
+installs_root="${ASDF_DATA_DIR:-${HOME:-}/.asdf}/installs/pipelinek"
+if [ "${#versions[@]}" -eq 0 ]; then
+  if [ ! -d "$installs_root" ]; then
+    printf 'no pipelinek installs found under %s\n' "$installs_root"
+    exit 0
+  fi
+  collected=""
+  for d in "$installs_root"/*/; do
+    [ -d "$d" ] || continue
+    collected+="${d%/}"$'\n'
+  done
+  if [ -z "$collected" ]; then
+    printf 'no pipelinek installs found under %s\n' "$installs_root"
+    exit 0
+  fi
+  # Newest last: the report reads like 'asdf list'.
+  mapfile -t versions < <(
+    printf '%s' "$collected" | while IFS= read -r p; do printf '%s\n' "${p##*/}"; done |
+      pk_sort_versions
+  )
+fi
+
+pk_deep_check() {
+  # $1 version, $2 install_dir. Prints what differs (or why verification
+  # could not run). 0 = matches the archive, 1 = differs, 2 = unverifiable.
+  local version="$1" install_dir="$2"
+  local tmp root="" topd f rel bad=""
+  tmp="$(mktemp -d)" || { printf 'could not create a temp directory\n'; return 2; }
+  # shellcheck disable=SC2064
+  trap "rm -rf '${tmp}'" RETURN
+
+  if ! pk_fetch_release_asset "$version" "$(pk_sums_asset)" "${tmp}/SHA256SUMS"; then
+    printf 'could not fetch SHA256SUMS (HTTP %s)\n' "${PK_LAST_STATUS:-000}"
+    return 2
+  fi
+  local zip_name expected actual
+  if ! zip_name="$(pk_distribution_zip "${tmp}/SHA256SUMS" 2>/dev/null)"; then
+    printf 'the published manifest names no distribution archive\n'
+    return 2
+  fi
+  if ! pk_fetch_release_asset "$version" "$zip_name" "${tmp}/${zip_name}"; then
+    printf 'could not fetch %s (HTTP %s)\n' "$zip_name" "${PK_LAST_STATUS:-000}"
+    return 2
+  fi
+  expected="$(pk_manifest_digest "${tmp}/SHA256SUMS" "$zip_name" 2>/dev/null)"
+  actual="$(sha256sum "${tmp}/${zip_name}" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    # What arrived disagrees with what the release claims about it. That
+    # indicts the path or the release, not the install: refusing to call the
+    # install corrupt here is what keeps --fix from deleting a good install
+    # because a CDN served junk.
+    printf 'the downloaded %s does not match its published digest\n' "$zip_name"
+    return 2
+  fi
+
+  unzip -q "${tmp}/${zip_name}" -d "${tmp}/x" || {
+    printf 'could not extract %s\n' "$zip_name"
+    return 2
+  }
+  # Find the archive's runtime root the way bin/install does: by the tree that
+  # actually holds bin/pipelinek, never by a name guessed from the version.
+  if [ -x "${tmp}/x/bin/pipelinek" ]; then
+    root="${tmp}/x"
+  else
+    for topd in "${tmp}/x"/*/; do
+      if [ -x "${topd}bin/pipelinek" ]; then root="${topd%/}"; break; fi
+    done
+  fi
+  if [ -z "$root" ]; then
+    printf '%s holds no bin/pipelinek\n' "$zip_name"
+    return 2
+  fi
+
+  while IFS= read -r f; do
+    rel="${f#"${root}"/}"
+    case "$rel" in bin/*|lib/*) ;; *) continue ;; esac
+    if [ ! -f "${install_dir}/${rel}" ]; then
+      bad+="absent from install: ${rel}"$'\n'
+      continue
+    fi
+    if [ "$(sha256sum "$f" | awk '{print $1}')" != \
+         "$(sha256sum "${install_dir}/${rel}" | awk '{print $1}')" ]; then
+      bad+="digest differs: ${rel}"$'\n'
+    fi
+  done < <(find "$root" -type f | sort)
+
+  if [ -n "$bad" ]; then
+    printf '%s' "$bad"
+    return 1
+  fi
+  return 0
+}
+
+corrupt_found=0
+unverified=0
+for version in "${versions[@]}"; do
+  install_dir="${installs_root}/${version}"
+  if [ ! -d "$install_dir" ]; then
+    printf '%-14s NOT INSTALLED  (%s)\n' "$version" "$install_dir"
+    continue
+  fi
+
+  verdict="OK"
+  detail=""
+  if reason="$(pk_install_health "$install_dir")"; then
+    if [ "$deep" -eq 1 ]; then
+      detail="$(pk_deep_check "$version" "$install_dir")"
+      case $? in
+        0) detail="matches ${version} archive" ;;
+        1) verdict="CORRUPT" ;;
+        *) verdict="UNVERIFIED"; unverified=$((unverified + 1)) ;;
+      esac
+    fi
+  else
+    verdict="CORRUPT"
+    detail="$reason"
+  fi
+
+  printf '%-14s %-11s %s\n' "$version" "$verdict" "$detail"
+
+  if [ "$verdict" = "CORRUPT" ]; then
+    corrupt_found=1
+    if [ "$fix" -eq 1 ]; then
+      rm -rf "$install_dir"
+      printf '%-14s REMOVED      reinstall with:  asdf install pipelinek %s\n' \
+        "$version" "$version"
+    fi
+  fi
+done
+
+if [ "$deep" -eq 1 ] && [ "$unverified" -gt 0 ]; then
+  printf '\n%s install(s) could not be verified (network or release problem);' \
+    "$unverified"
+  printf ' --fix left them untouched.\n'
+fi
+[ "$corrupt_found" -eq 0 ] || exit 1
+exit 0

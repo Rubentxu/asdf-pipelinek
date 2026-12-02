@@ -683,6 +683,203 @@ latest_fallback="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$FALLBACK_FIXTURES" \
 assert_eq "latest-stable resolves the stable version from tag refs" "0.75.0" "$latest_fallback"
 
 ########################################################################
+section "corrupt install detection (bin/exec-env, bin/verify-install)"
+
+# asdf answers "already installed" without revalidating the directory, so a
+# dir labelled 0.103.0 can hold 0.102.0's jars forever. These tests pin the
+# two defences: the exec-env tripwire and the verify-install doctor.
+
+make_install_tree() {
+  # $1 root, then the versions of the pipeline-application jars to place.
+  local root="$1"; shift
+  mkdir -p "${root}/bin" "${root}/lib"
+  printf '#!/bin/sh\necho stub\n' > "${root}/bin/pipelinek"
+  chmod +x "${root}/bin/pipelinek"
+  local jv
+  for jv in "$@"; do
+    printf 'content-%s\n' "$jv" > "${root}/lib/pipeline-application-${jv}.jar"
+  done
+}
+
+HEALTH="${WORK}/installs/pipelinek/0.103.0"
+make_install_tree "$HEALTH" 0.103.0
+rc=0; out="$(pk_install_health "$HEALTH")" || rc=$?
+assert_eq "matching install is healthy" "0" "$rc"
+
+# THE production failure: asdf said 0.103.0 was installed, pipelinek said 0.102.0.
+mkdir -p "${WORK}/installs/pipelinek"
+make_install_tree "${WORK}/installs/pipelinek/0.103.0x" 0.102.0
+rc=0; out="$(pk_install_health "${WORK}/installs/pipelinek/0.103.0x")" || rc=$?
+assert_eq "a dir holding another version's jars is flagged" "1" "$rc"
+assert_contains "and the reason names the real jar version" "0.102.0" "$out"
+
+# A promoted rc ships the GA's bytes: 0.43.0 legitimately holds
+# pipeline-application-0.43.0-rc1.jar (measured on the real 0.43.0 install).
+RC_OK="${WORK}/installs/pipelinek/0.43.0-promoted"
+make_install_tree "$RC_OK" 0.43.0-rc1
+rc=0; out="$(pk_install_health "$RC_OK")" || rc=$?
+assert_status "the promoted-rc base version is NOT flagged: $out" "0" "$rc"
+
+MIXED="${WORK}/installs/pipelinek/0.103.0-mixed"
+make_install_tree "$MIXED" 0.103.0 0.102.0
+rc=0; out="$(pk_install_health "$MIXED")" || rc=$?
+assert_eq "mixed runtime jars are flagged" "1" "$rc"
+assert_contains "and the reason says they mix" "mixes 2" "$out"
+
+# Measured on the real v0.51.0-rc1 install: that archive ships every jar twice,
+# as 0.51.0 and 0.51.0-rc1. Same base, so it is a promote-era build quirk, not
+# a copied install. Flagging it would make the tripwire cry wolf on a release
+# asdf itself installed from verified bytes.
+DUAL="${WORK}/installs/pipelinek/0.51.0-rc1-dual"
+make_install_tree "$DUAL" 0.51.0 0.51.0-rc1
+rc=0; out="$(pk_install_health "$DUAL")" || rc=$?
+assert_status "an rc dir holding its GA's duplicate jars is NOT flagged: $out" "0" "$rc"
+
+EMPTY="${WORK}/installs/pipelinek/0.99.0-empty"
+mkdir -p "$EMPTY"
+rc=0; out="$(pk_install_health "$EMPTY")" || rc=$?
+assert_eq "an empty leftover dir is flagged" "1" "$rc"
+
+JARS="${WORK}/installs/pipelinek/0.99.0-otherlayout"
+mkdir -p "${JARS}/bin" "${JARS}/lib"
+printf '#!/bin/sh\n' > "${JARS}/bin/pipelinek"; chmod +x "${JARS}/bin/pipelinek"
+printf 'x\n' > "${JARS}/lib/some-other-thing.jar"
+rc=0; out="$(pk_install_health "$JARS")" || rc=$?
+assert_status "an unknown-but-nonempty layout is NOT flagged: $out" "0" "$rc"
+
+# --- bin/exec-env contract ---
+out="$(ASDF_INSTALL_PATH="${WORK}/installs/pipelinek/0.103.0x" \
+  "${REPO_ROOT}/bin/exec-env" 2>"${WORK}/warn.txt")"
+status=$?
+assert_eq "exec-env never blocks a command" "0" "$status"
+assert_eq "exec-env emits no stdout (asdf evals it)" "" "$out"
+warn="$(cat "${WORK}/warn.txt")"
+assert_contains "exec-env warns about the corrupt dir on stderr" "corrupt" "$warn"
+assert_contains "and gives the exact repair command" \
+  "asdf uninstall pipelinek 0.103.0x" "$warn"
+
+out="$(ASDF_INSTALL_PATH="$HEALTH" "${REPO_ROOT}/bin/exec-env" 2>&1)"
+assert_eq "a healthy install is silent on both streams" "" "$out"
+
+out="$(ASDF_INSTALL_PATH="${WORK}/installs/pipelinek/0.103.0x" \
+  PIPELINEK_SKIP_INSTALL_CHECK=1 "${REPO_ROOT}/bin/exec-env" 2>&1)"
+assert_eq "the skip switch silences the tripwire entirely" "" "$out"
+
+out="$(ASDF_INSTALL_PATH="${WORK}/installs/pipelinek/does-not-exist" \
+  "${REPO_ROOT}/bin/exec-env" 2>&1)"
+status=$?
+assert_eq "a missing install dir still exits 0 (warn, never block)" "0" "$status"
+
+# --- bin/verify-install: cheap mode ---
+DATA="${WORK}/data"
+make_install_tree "${DATA}/installs/pipelinek/0.102.0" 0.102.0
+make_install_tree "${DATA}/installs/pipelinek/0.103.0" 0.102.0   # the bug
+out="$(ASDF_DATA_DIR="$DATA" "${REPO_ROOT}/bin/verify-install" 2>&1)"
+status=$?
+assert_eq "verify-install exits 1 when a corrupt install exists" "1" "$status"
+# The report is column-padded; normalise spaces so the assertions state the
+# pairing of version and verdict, not the padding width.
+norm="$(printf '%s' "$out" | tr -s ' ')"
+assert_contains "it names the corrupt version" "0.103.0 CORRUPT" "$norm"
+assert_contains "and passes the healthy one" "0.102.0 OK" "$norm"
+
+out="$(ASDF_DATA_DIR="$DATA" "${REPO_ROOT}/bin/verify-install" 0.99.9 2>&1)"
+status=$?
+assert_eq "an uninstalled version is reported, not an error" "0" "$status"
+assert_contains "and says NOT INSTALLED" "NOT INSTALLED" "$out"
+
+out="$(ASDF_DATA_DIR="$DATA" "${REPO_ROOT}/bin/verify-install" --fix 2>&1)"
+assert_contains "--fix removes the corrupt install" "REMOVED" "$out"
+if [ ! -e "${DATA}/installs/pipelinek/0.103.0" ]; then
+  ok "the corrupt dir is actually gone"
+else
+  fail "the corrupt dir is actually gone" "still there"
+fi
+if [ -x "${DATA}/installs/pipelinek/0.102.0/bin/pipelinek" ]; then
+  ok "--fix never touches the healthy install"
+else
+  fail "--fix never touches the healthy install" "it was removed or broke"
+fi
+
+out="$(ASDF_DATA_DIR="${WORK}/no-data-here" "${REPO_ROOT}/bin/verify-install" 2>&1)"
+assert_status "no installs at all is not a failure" "0" "$?"
+assert_contains "and it says where it looked" "no pipelinek installs found" "$out"
+
+# --- bin/verify-install: --deep against a served archive ---
+# A deep check is the only one that catches jars NAMED correctly whose BYTES
+# were edited or left half-written. The archive is served by the curl stub, so
+# this stays hermetic.
+DEEP_ZIP="${WORK}/deepsrc"
+mkdir -p "$DEEP_ZIP"
+cat > "${DEEP_ZIP}/launcher-bytes" <<'LAUNCHER'
+#!/bin/sh
+echo deep-stub-launcher
+LAUNCHER
+make_deep_release() {
+  # Builds pipelinek-0.43.0.zip with a versioned runtime jar, publishes its
+  # digest into the fixtures dir, and prints the zip path.
+  local work; work="$(mktemp -d)"
+  mkdir -p "${work}/pipelinek-0.43.0/bin" "${work}/pipelinek-0.43.0/lib"
+  cp "${DEEP_ZIP}/launcher-bytes" "${work}/pipelinek-0.43.0/bin/pipelinek"
+  chmod +x "${work}/pipelinek-0.43.0/bin/pipelinek"
+  printf 'official-runtime-bytes\n' > "${work}/pipelinek-0.43.0/lib/pipeline-application-0.43.0.jar"
+  ( cd "$work" && zip -qr "${DEEP_ZIP}/pipelinek-0.43.0.zip" pipelinek-0.43.0 )
+  rm -rf "$work"
+  local d; d="$(sha256sum "${DEEP_ZIP}/pipelinek-0.43.0.zip" | awk '{print $1}')"
+  printf '%s  pipelinek-0.43.0.zip\n' "$d" > "${DEEP_ZIP}/SHA256SUMS"
+}
+make_deep_release
+
+# Install through the REAL pipeline (download+install against the stub) so the
+# tree under test has exactly the shape bin/install produces.
+DEEP_DATA="${WORK}/deepdata"
+DEEP_DL="${WORK}/deepdl"
+mkdir -p "$DEEP_DL"
+PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$DEEP_ZIP" ASDF_INSTALL_TYPE=version \
+  ASDF_INSTALL_VERSION=0.43.0 ASDF_DOWNLOAD_PATH="$DEEP_DL" \
+  "${REPO_ROOT}/bin/download" >/dev/null 2>&1
+PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$DEEP_ZIP" ASDF_INSTALL_TYPE=version \
+  ASDF_INSTALL_VERSION=0.43.0 ASDF_DOWNLOAD_PATH="$DEEP_DL" \
+  ASDF_INSTALL_PATH="${DEEP_DATA}/installs/pipelinek/0.43.0" \
+  "${REPO_ROOT}/bin/install" >/dev/null 2>&1
+
+out="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$DEEP_ZIP" ASDF_DATA_DIR="$DEEP_DATA" \
+  "${REPO_ROOT}/bin/verify-install" --deep 2>&1)"
+status=$?
+assert_eq "deep verification passes a faithful install" "0" "$status"
+assert_contains "and reports it against the archive" "matches 0.43.0 archive" "$out"
+
+# Correct file NAME, correct directory label, wrong BYTES: the cheap check
+# cannot see this, the deep one must. The label has to stay 0.43.0 or the
+# cheap check would catch the copy first and the deep path would go untested.
+TAMPER_DATA="${WORK}/deepdata2"
+TAMPERED="${TAMPER_DATA}/installs/pipelinek/0.43.0"
+mkdir -p "${TAMPER_DATA}/installs/pipelinek"
+cp -r "${DEEP_DATA}/installs/pipelinek/0.43.0" "$TAMPERED"
+printf 'tampered\n' > "${TAMPERED}/lib/pipeline-application-0.43.0.jar"
+out="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$DEEP_ZIP" ASDF_DATA_DIR="$TAMPER_DATA" \
+  "${REPO_ROOT}/bin/verify-install" --deep 2>&1)"
+status=$?
+assert_eq "deep verification catches edited bytes under a correct name" "1" "$status"
+assert_contains "and points at the exact file" "digest differs: lib/pipeline-application-0.43.0.jar" "$out"
+
+# A version the network cannot confirm is UNVERIFIED, never CORRUPT, and --fix
+# must leave it alone: a failed fetch is not evidence about the install.
+out="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="${WORK}/no-overrides" \
+  ASDF_DATA_DIR="$DEEP_DATA" "${REPO_ROOT}/bin/verify-install" --deep --fix 0.43.0 2>&1)"
+status=$?
+assert_eq "an unfetchable archive is not an install failure" "0" "$status"
+assert_contains "and it is reported as UNVERIFIED" "UNVERIFIED" "$out"
+if [ -x "${DEEP_DATA}/installs/pipelinek/0.43.0/bin/pipelinek" ]; then
+  ok "--fix never removes an install it could not verify"
+else
+  fail "--fix never removes an install it could not verify" "it was deleted"
+fi
+
+assert_status "a bad option is a usage error" "2" \
+  "$("${REPO_ROOT}/bin/verify-install" --nope >/dev/null 2>&1; echo $?)"
+
+########################################################################
 printf '\n'
 if [ "$FAIL" -eq 0 ]; then
   green "all ${PASS} assertions passed"

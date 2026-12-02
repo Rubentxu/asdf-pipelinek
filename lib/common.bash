@@ -432,3 +432,80 @@ pk_filter_prefix() {
   local esc="${query//./\\.}"
   printf '%s\n' "$lines" | grep -E "^${esc}" || true
 }
+
+# Strip prerelease/build metadata: "0.47.0-rc2" and "0.47.0+b5" -> "0.47.0".
+pk_version_base() {
+  printf '%s\n' "${1%%[-+]*}"
+}
+
+# Cheap, no-execution assessment of an installed pipelinek directory.
+# Prints a reason and returns 1 only when the directory is PROVABLY inconsistent
+# (an empty leftover, a copied or mislabeled install); returns 0 when healthy or
+# when the layout is simply unrecognised.
+#
+# asdf reports "already installed" without revalidating the directory, so an
+# install labelled X that holds another release's jars serves the old version
+# silently forever. The version baked into the runtime jar's file name is the
+# release's own statement of what was built, so X-holding-only-Y (Y not the
+# base of X) is the fingerprint of that corruption.
+#
+# The base comparison is not a courtesy: a promoted GA ships the candidate's
+# bytes, so the real "0.43.0" install legitimately holds
+# pipeline-application-0.43.0-rc1.jar. Rejecting that would make the tripwire
+# cry wolf on every release candidate.
+pk_install_health() {
+  local install_dir="$1"
+  local dir_version="${install_dir##*/}"
+
+  if [ ! -x "${install_dir}/bin/pipelinek" ]; then
+    printf 'the launcher bin/pipelinek is missing or not executable\n'
+    return 1
+  fi
+
+  shopt -s nullglob
+  local jars=("${install_dir}"/lib/pipeline-application-*.jar)
+  local any_jars=("${install_dir}"/lib/*.jar)
+  shopt -u nullglob
+
+  if [ "${#jars[@]}" -eq 0 ]; then
+    if [ "${#any_jars[@]}" -eq 0 ]; then
+      printf 'no runtime jars under lib/\n'
+      return 1
+    fi
+    # A lib/ that exists but uses a naming this check does not know: nothing
+    # is promised about it, so nothing may be flagged from it.
+    return 0
+  fi
+
+  local jar v versions="" unique count base_bases n_bases
+  for jar in "${jars[@]}"; do
+    v="${jar##*/}"; v="${v#pipeline-application-}"; v="${v%.jar}"
+    versions+="${v}"$'\n'
+  done
+  unique="$(printf '%s' "$versions" | sort -u)"
+  count="$(printf '%s\n' "$unique" | grep -c . || true)"
+  # Distinct names are not by themselves corruption: the real v0.51.0-rc1
+  # archive ships every jar TWICE, as 0.51.0 and 0.51.0-rc1, a promote-era
+  # appImage quirk measured on the installed release. Only jars whose BASES
+  # differ can mean a copied or merged install.
+  if [ "$count" -gt 1 ]; then
+    base_bases="$(printf '%s\n' "$unique" | while IFS= read -r v; do
+      pk_version_base "$v"
+    done | sort -u)"
+    n_bases="$(printf '%s\n' "$base_bases" | grep -c . || true)"
+    if [ "$n_bases" -gt 1 ]; then
+      printf 'the install mixes 2+ runtime version lines: %s\n' \
+        "$(printf '%s' "$unique" | tr '\n' ' ')"
+      return 1
+    fi
+  fi
+
+  v="$(printf '%s\n' "$unique" | head -1)"
+  if [ "$v" != "$dir_version" ] && \
+     [ "$(pk_version_base "$v")" != "$(pk_version_base "$dir_version")" ]; then
+    printf 'the directory says %s but its runtime jars are %s\n' \
+      "$dir_version" "$(printf '%s' "$unique" | tr '\n' ' ')"
+    return 1
+  fi
+  return 0
+}

@@ -73,7 +73,44 @@ release has ever published. Reading the name fixes release candidates and
 promoted GA releases at the same time, without either renaming assets.
 
 If the manifest lists no such entry, or more than one, the install aborts
-without installing anything. Guessing between candidates is exactly the failure
+without installing anything.
+
+## Detecting corrupt installs
+
+asdf answers `version X is already installed` **without revalidating the
+directory**, so an install labelled `0.103.0` that holds `0.102.0`'s jars — a
+copy, a rename, a half-written leftover — serves the old version silently
+forever. `asdf install --force` (asdf ≥ 0.15) rebuilds it, but it detects
+nothing. The plugin adds two checks of its own:
+
+**`bin/exec-env` tripwire.** On every `pipelinek` invocation, the callback
+compares the install directory's label with the version baked into the names of
+its `lib/pipeline-application-*.jar` files. A provable mismatch prints a
+warning to stderr with the exact repair command. It never blocks the command,
+never starts a JVM, and says nothing about layouts it cannot judge (a promoted
+GA holding its candidate's jars is legitimate; so is the duplicate-jar shape of
+the real v0.51.0-rc1 archive). Silence it with
+`export PIPELINEK_SKIP_INSTALL_CHECK=1`.
+
+**`bin/verify-install` doctor.** Checks every installed version (or just the
+ones you name):
+
+```bash
+bash bin/verify-install              # name-level check, offline, fast
+bash bin/verify-install --deep       # + re-download the release ZIP, verify its
+                                     #   published SHA-256, compare every bin/
+                                     #   and lib/ file digest
+bash bin/verify-install --fix        # remove installs PROVEN corrupt
+```
+
+`--fix` only deletes what is demonstrably inconsistent: an install that could
+not be verified (network down, release gone) is reported `UNVERIFIED` and left
+untouched — a failed fetch is not evidence about the install. After a removal,
+reinstall normally:
+
+```bash
+asdf install pipelinek 0.103.0
+``` Guessing between candidates is exactly the failure
 this replaces.
 
 ## Version policy
