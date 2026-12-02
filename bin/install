@@ -86,6 +86,39 @@ if [ ! -x "${install_dir}/bin/pipelinek" ]; then
   exit 1
 fi
 
+# Verify our own work before declaring success. asdf will never do it after us:
+# "already installed" never revalidates contents, so a tree mislabeled or
+# half-written here would silently serve another version forever. The verified
+# archive is still on disk, so the byte-level check costs no network.
+verify_tmp="$(mktemp -d)"
+if ! unzip -q "$zip_path" -d "$verify_tmp"; then
+  rm -rf "$verify_tmp" "$install_dir"
+  echo "ERROR: re-extraction of ${zip_name} failed. Fail-closed abort." >&2
+  exit 1
+fi
+if ! runtime_root="$(pk_find_runtime_root "$verify_tmp")"; then
+  rm -rf "$verify_tmp" "$install_dir"
+  echo "ERROR: ${zip_name} holds no bin/pipelinek to verify against. Fail-closed abort." >&2
+  exit 1
+fi
+if ! diff_lines="$(pk_install_matches_archive "$install_dir" "$runtime_root")"; then
+  rm -rf "$verify_tmp" "$install_dir"
+  echo "ERROR: installed files do not match the verified archive. Fail-closed abort;" >&2
+  echo "nothing was left installed." >&2
+  # shellcheck disable=SC2086  # deliberate: one diff per line, unquoted so each becomes an argument
+  printf '  %s\n' $diff_lines >&2
+  exit 1
+fi
+rm -rf "$verify_tmp"
+
+if ! health_reason="$(pk_install_health "$install_dir")"; then
+  rm -rf "$install_dir"
+  echo "ERROR: the installed directory is inconsistent: ${health_reason}." >&2
+  echo "Fail-closed abort; nothing was left installed." >&2
+  exit 1
+fi
+
+echo "Verified: installed bin/ and lib/ match ${zip_name}."
 echo "pipelinek ${VERSION} installed."
 echo
 echo "NOTE: PipelineK requires JDK 21+. If 'pipelinek version' fails with a Java error:"

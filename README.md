@@ -81,7 +81,13 @@ asdf answers `version X is already installed` **without revalidating the
 directory**, so an install labelled `0.103.0` that holds `0.102.0`'s jars — a
 copy, a rename, a half-written leftover — serves the old version silently
 forever. `asdf install --force` (asdf ≥ 0.15) rebuilds it, but it detects
-nothing. The plugin adds two checks of its own:
+nothing. The plugin closes the hole at three moments:
+
+**`bin/install` verifies its own work.** Before declaring success it compares
+every installed `bin/` and `lib/` file against the still-on-disk verified
+archive, and runs the name-level health check below. A mismatch aborts the
+install, removes the partial tree, and costs no network (the archive is
+already in hand).
 
 **`bin/exec-env` tripwire.** On every `pipelinek` invocation, the callback
 compares the install directory's label with the version baked into the names of

@@ -509,3 +509,48 @@ pk_install_health() {
   fi
   return 0
 }
+
+# Locate the runtime root of an extracted release archive: the directory that
+# actually holds bin/pipelinek. Never a name guessed from the version (the same
+# structural rule bin/install follows when flattening).
+# $1 extracted tree root. Prints the root path; returns 1 when none is found.
+pk_find_runtime_root() {
+  local base="$1" d
+  if [ -x "${base}/bin/pipelinek" ]; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  for d in "${base}"/*/; do
+    if [ -x "${d}bin/pipelinek" ]; then
+      printf '%s\n' "${d%/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Byte-for-byte agreement between an installed tree and a runtime archive root.
+# $1 install_dir, $2 archive runtime root. Prints one line per disagreement;
+# returns 1 when there is any. Covers only the files the launcher consumes
+# (bin/ and lib/): extra files elsewhere in the install belong to the wrapper
+# directory the archive carries and are not the install's promise.
+pk_install_matches_archive() {
+  local install_dir="$1" root="$2" f rel bad=""
+  while IFS= read -r f; do
+    rel="${f#"${root}"/}"
+    case "$rel" in bin/*|lib/*) ;; *) continue ;; esac
+    if [ ! -f "${install_dir}/${rel}" ]; then
+      bad+="absent from install: ${rel}"$'\n'
+      continue
+    fi
+    if [ "$(sha256sum "$f" | awk '{print $1}')" != \
+         "$(sha256sum "${install_dir}/${rel}" | awk '{print $1}')" ]; then
+      bad+="digest differs: ${rel}"$'\n'
+    fi
+  done < <(find "$root" -type f | sort)
+  if [ -n "$bad" ]; then
+    printf '%s' "$bad"
+    return 1
+  fi
+  return 0
+}

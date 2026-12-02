@@ -69,7 +69,7 @@ pk_deep_check() {
   # $1 version, $2 install_dir. Prints what differs (or why verification
   # could not run). 0 = matches the archive, 1 = differs, 2 = unverifiable.
   local version="$1" install_dir="$2"
-  local tmp root="" topd f rel bad=""
+  local tmp root=""
   tmp="$(mktemp -d)" || { printf 'could not create a temp directory\n'; return 2; }
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
@@ -102,38 +102,15 @@ pk_deep_check() {
     printf 'could not extract %s\n' "$zip_name"
     return 2
   }
-  # Find the archive's runtime root the way bin/install does: by the tree that
-  # actually holds bin/pipelinek, never by a name guessed from the version.
-  if [ -x "${tmp}/x/bin/pipelinek" ]; then
-    root="${tmp}/x"
-  else
-    for topd in "${tmp}/x"/*/; do
-      if [ -x "${topd}bin/pipelinek" ]; then root="${topd%/}"; break; fi
-    done
-  fi
-  if [ -z "$root" ]; then
+  if ! root="$(pk_find_runtime_root "${tmp}/x")"; then
     printf '%s holds no bin/pipelinek\n' "$zip_name"
     return 2
   fi
 
-  while IFS= read -r f; do
-    rel="${f#"${root}"/}"
-    case "$rel" in bin/*|lib/*) ;; *) continue ;; esac
-    if [ ! -f "${install_dir}/${rel}" ]; then
-      bad+="absent from install: ${rel}"$'\n'
-      continue
-    fi
-    if [ "$(sha256sum "$f" | awk '{print $1}')" != \
-         "$(sha256sum "${install_dir}/${rel}" | awk '{print $1}')" ]; then
-      bad+="digest differs: ${rel}"$'\n'
-    fi
-  done < <(find "$root" -type f | sort)
-
-  if [ -n "$bad" ]; then
-    printf '%s' "$bad"
-    return 1
+  if pk_install_matches_archive "$install_dir" "$root"; then
+    return 0
   fi
-  return 0
+  return 1
 }
 
 corrupt_found=0

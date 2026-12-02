@@ -682,13 +682,8 @@ latest_fallback="$(PATH="${STUB_BIN}:$PATH" STUB_FIXTURES="$FALLBACK_FIXTURES" \
   "${REPO_ROOT}/bin/latest-stable" 2>/dev/null)"
 assert_eq "latest-stable resolves the stable version from tag refs" "0.75.0" "$latest_fallback"
 
-########################################################################
-section "corrupt install detection (bin/exec-env, bin/verify-install)"
-
-# asdf answers "already installed" without revalidating the directory, so a
-# dir labelled 0.103.0 can hold 0.102.0's jars forever. These tests pin the
-# two defences: the exec-env tripwire and the verify-install doctor.
-
+# Build a minimal installed tree: executable launcher plus the named runtime
+# jars. Defined here because both new sections need it.
 make_install_tree() {
   # $1 root, then the versions of the pipeline-application jars to place.
   local root="$1"; shift
@@ -700,6 +695,86 @@ make_install_tree() {
     printf 'content-%s\n' "$jv" > "${root}/lib/pipeline-application-${jv}.jar"
   done
 }
+
+########################################################################
+section "bin/install verifies its own work (the already-installed trap)"
+
+# asdf revalidates NOTHING after the first install, so the only moment a broken
+# tree can be caught for free is while the verified archive is still in hand.
+# These tests pin that the gate aborts and leaves no half-install behind.
+
+make_versioned_zip() {
+  # $1 out, $2 topdir, $3 version baked into the runtime jar's NAME.
+  local out="$1" topdir="$2" jar_version="$3"
+  local work; work="$(mktemp -d)"
+  mkdir -p "${work}/${topdir}/bin" "${work}/${topdir}/lib"
+  printf '#!/bin/sh\necho v\n' > "${work}/${topdir}/bin/pipelinek"
+  chmod +x "${work}/${topdir}/bin/pipelinek"
+  printf 'j\n' > "${work}/${topdir}/lib/pipeline-application-${jar_version}.jar"
+  ( cd "$work" && zip -qr "$out" "$topdir" )
+  rm -rf "$work"
+}
+
+GATE_DL="${WORK}/gatedl"
+mkdir -p "$GATE_DL"
+# The archive itself is consistent; its jar merely says 9.99.9 while the install
+# is requested as 0.43.0. That is exactly the mislabeled-install shape.
+make_versioned_zip "${GATE_DL}/pipelinek-0.43.0.zip" "pipelinek-0.43.0" 9.99.9
+out="$(ASDF_INSTALL_TYPE=version ASDF_INSTALL_VERSION=0.43.0 \
+  ASDF_DOWNLOAD_PATH="$GATE_DL" ASDF_INSTALL_PATH="${WORK}/gateinstall" \
+  "${REPO_ROOT}/bin/install" 2>&1)"
+status=$?
+assert_eq "install fails closed on a mislabeled runtime jar" "1" "$status"
+assert_contains "and names the inconsistency" "inconsistent" "$out"
+assert_eq "and leaves nothing installed" "0" \
+  "$(find "${WORK}/gateinstall" -mindepth 1 2>/dev/null | grep -c . || true)"
+
+# The honest path still installs, and now says the tree was checked against the
+# archive it came from.
+out="$(ASDF_INSTALL_TYPE=version ASDF_INSTALL_VERSION=0.43.0 \
+  ASDF_DOWNLOAD_PATH="$DL" ASDF_INSTALL_PATH="${WORK}/install-ok" \
+  "${REPO_ROOT}/bin/install" 2>&1)"
+status=$?
+assert_status "a faithful archive still installs" "0" "$status"
+assert_contains "install verifies the tree against the archive" \
+  "Verified: installed bin/ and lib/ match" "$out"
+assert_contains "and keeps its announced success line" "pipelinek 0.43.0 installed." "$out"
+
+# --- the shared helpers both bin/install and bin/verify-install now use ---
+ARCH="${WORK}/archroot"
+make_install_tree "$ARCH" 1.0.0
+rc=0; out="$(pk_install_matches_archive "$ARCH" "$ARCH")" || rc=$?
+assert_eq "a tree matches itself" "0" "$rc"
+printf 'tampered\n' > "${ARCH}/lib/pipeline-application-1.0.0.jar"
+rc=0; out="$(pk_install_matches_archive "$ARCH" "$ARCH")" || rc=$?
+# self-comparison cannot see this; compare against a pristine copy instead.
+ARCH2="${WORK}/archroot2"
+make_install_tree "$ARCH2" 1.0.0
+rc=0; out="$(pk_install_matches_archive "$ARCH2" "$ARCH")" || rc=$?
+assert_eq "an edited file is caught by digest" "1" "$rc"
+assert_contains "and pointed at by name" "digest differs: lib/pipeline-application-1.0.0.jar" "$out"
+rm -f "${ARCH2}/bin/pipelinek"
+rc=0; out="$(pk_install_matches_archive "$ARCH2" "$ARCH")" || rc=$?
+assert_contains "a missing file is named as absent" "absent from install: bin/pipelinek" "$out"
+
+FLAT="${WORK}/flatarch"
+make_install_tree "$FLAT" 1.0.0
+assert_eq "a flat tree is its own runtime root" "$FLAT" "$(pk_find_runtime_root "$FLAT")"
+NESTED="${WORK}/nestedarch"
+mkdir -p "${NESTED}/pipelinek-0.43.0-rc1/bin"
+printf '#!/bin/sh\n' > "${NESTED}/pipelinek-0.43.0-rc1/bin/pipelinek"
+chmod +x "${NESTED}/pipelinek-0.43.0-rc1/bin/pipelinek"
+assert_eq "a wrapper dir is resolved structurally, not by name" \
+  "${NESTED}/pipelinek-0.43.0-rc1" "$(pk_find_runtime_root "$NESTED")"
+rc=0; pk_find_runtime_root "${WORK}/no-here-at-ll" >/dev/null || rc=$?
+assert_eq "a tree with no launcher has no runtime root" "1" "$rc"
+
+########################################################################
+section "corrupt install detection (bin/exec-env, bin/verify-install)"
+
+# asdf answers "already installed" without revalidating the directory, so a
+# dir labelled 0.103.0 can hold 0.102.0's jars forever. These tests pin the
+# two defences: the exec-env tripwire and the verify-install doctor.
 
 HEALTH="${WORK}/installs/pipelinek/0.103.0"
 make_install_tree "$HEALTH" 0.103.0
