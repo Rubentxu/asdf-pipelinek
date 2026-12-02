@@ -80,8 +80,9 @@ without installing anything.
 asdf answers `version X is already installed` **without revalidating the
 directory**, so an install labelled `0.103.0` that holds `0.102.0`'s jars — a
 copy, a rename, a half-written leftover — serves the old version silently
-forever. `asdf install --force` (asdf ≥ 0.15) rebuilds it, but it detects
-nothing. The plugin closes the hole at three moments:
+forever. Rebuilding one is `asdf uninstall pipelinek X && asdf install
+pipelinek X` (`asdf install --force` does NOT exist as of asdf v0.19.0, measured
+locally). The plugin closes the hole at three moments:
 
 **`bin/install` verifies its own work.** Before declaring success it compares
 every installed `bin/` and `lib/` file against the still-on-disk verified
